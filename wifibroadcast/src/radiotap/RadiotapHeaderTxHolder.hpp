@@ -19,10 +19,11 @@
  */
 class RadiotapHeaderTxHolder {
  public:
-  explicit RadiotapHeaderTxHolder() {
+  explicit RadiotapHeaderTxHolder(bool air_tx = false) : m_air_tx(air_tx) {
     m_console = wifibroadcast::log::get_default();
   }
   void thread_safe_set(RadiotapHeaderTx::UserSelectableParams params) {
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams = params;
     update_locked();
   }
@@ -34,11 +35,13 @@ class RadiotapHeaderTxHolder {
  public:
   void update_mcs_index(uint8_t mcs_index) {
     m_console->debug("update_mcs_index {}", mcs_index);
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.mcs_index = mcs_index;
     update_locked();
   }
   void update_channel_width(int width_mhz) {
     m_console->debug("update_channel_width {}", width_mhz);
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.bandwidth = width_mhz;
     update_locked();
   }
@@ -48,31 +51,39 @@ class RadiotapHeaderTxHolder {
       m_console->warn("Invalid stbc index");
       return;
     }
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.stbc = stbc;
     update_locked();
   }
   void update_guard_interval(bool short_gi) {
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.short_gi = short_gi;
     update_locked();
   }
   void update_ldpc(bool ldpc) {
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.ldpc = ldpc;
     update_locked();
   }
   void update_set_flag_tx_no_ack(bool enable) {
+    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
     m_radioTapHeaderParams.set_flag_tx_no_ack = enable;
     update_locked();
   }
 
  private:
   void update_locked() {
-    auto header = RadiotapHeaderTx{m_radioTapHeaderParams};
-    // Swap out the actual header (thread-safe)
-    std::lock_guard<std::mutex> guard(m_radiotap_header_mutex);
-    m_radiotap_header = header;
+    auto params = m_radioTapHeaderParams;
+    // Low-MCS Air video on a 10 MHz link can suffer heavy loss with STBC.
+    // Keep the requested value so a width or MCS change restores it.
+    if (m_air_tx && params.bandwidth == 10 && params.mcs_index <= 2) {
+      params.stbc = 0;
+    }
+    m_radiotap_header = RadiotapHeaderTx{params};
   }
 
  private:
+  const bool m_air_tx;
   std::shared_ptr<spdlog::logger> m_console;
   RadiotapHeaderTx::UserSelectableParams m_radioTapHeaderParams{};
   RadiotapHeaderTx m_radiotap_header{RadiotapHeaderTx::UserSelectableParams{}};

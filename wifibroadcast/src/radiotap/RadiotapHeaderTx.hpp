@@ -171,6 +171,10 @@ class RadiotapHeaderTx {
     return (const uint8_t *)&radiotapHeaderData;
   }
   constexpr std::size_t getSize() const { return SIZE_BYTES; }
+  bool stbc_enabled() const {
+    return (radiotapHeaderData.mcs.flags &
+            (3U << IEEE80211_RADIOTAP_MCS_STBC_SHIFT)) != 0;
+  }
   static std::string user_params_to_string(const UserSelectableParams &params) {
     return fmt::format("BW:{} MCS:{} SGI:{} STBC:{} LDPC:{} NO_ACK:{}",
                        params.bandwidth, params.mcs_index, params.short_gi,
