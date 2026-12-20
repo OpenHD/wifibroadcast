@@ -30,6 +30,10 @@ WBStreamTx::WBStreamTx(
                   options.radio_port, options.enable_fec ? "Y" : "N",
                   options.enable_retransmission ? "Y" : "N");
 
+  // A feedback callback can run immediately after registration.
+  if (options.enable_fec)
+    m_block_queue = std::make_unique<BlockQueueType>(options.block_data_queue_size);
+
   // If retransmission enabled, register listener for requests
   if (options.enable_retransmission || options.allow_video_repair) {
     auto cb_packet = [this](uint64_t nonce, int wlan_index, const uint8_t* data,
@@ -41,7 +45,7 @@ WBStreamTx::WBStreamTx(
         if (h.packet_type == video_repair::kReport && h.total_length == sizeof(report) &&
             h.packet_flags <= 1 && report.missing <= report.expected &&
             report.expected <= 1100000)
-          m_repair.report(report, video_repair::Clock::now());
+          handle_video_feedback(report);
         return;
       }
       if (options.allow_video_repair &&
@@ -51,7 +55,7 @@ WBStreamTx::WBStreamTx(
         if (message.header.packet_type == video_repair::kFeedback &&
             message.header.total_length == sizeof(message) &&
             message.header.packet_flags == 0) {
-          m_repair.feedback(message, video_repair::Clock::now());
+          handle_video_feedback(video_repair::Report{message});
           return;
         }
       }
@@ -85,8 +89,6 @@ WBStreamTx::WBStreamTx(
 
   if (options.enable_fec) {
     // m_block_queue=std::make_unique<moodycamel::BlockingReaderWriterCircularBuffer<std::shared_ptr<EnqueuedBlock>>>(options.block_data_queue_size);
-    m_block_queue =
-        std::make_unique<BlockQueueType>(options.block_data_queue_size);
     m_fec_encoder = std::make_unique<FECEncoder>();
     auto cb = [this](const uint8_t* packet, int packet_len) {
       // Use the current block's packet type for the outgoing packet
@@ -306,7 +308,7 @@ void WBStreamTx::loop_process_data() {
       const bool repair_window = options.allow_video_repair &&
                                  m_repair.live(video_repair::Clock::now());
       auto opt_frame = m_block_queue->wait_dequeue_timed(
-          std::chrono::milliseconds(repair_window ? 1 : 100));
+          repair_window ? video_repair::kDeadline : std::chrono::milliseconds(100));
       if (!opt_frame && repair_window) try_video_repair();
       if (opt_frame.has_value()) {
         auto frame = opt_frame.value();
@@ -485,6 +487,9 @@ void WBStreamTx::prepare_and_send_packet(const uint8_t* data, int len,
       header->packet_flags |= video_repair::kEnd;
       if (m_weak_uplink.load()) header->packet_flags |= video_repair::kWeakUplink;
       m_repair.last_sequence = header->stream_packet_idx;
+    } else if (m_remaining_fragments <= video_repair::kEarlyWindow) {
+      header->packet_flags |= m_remaining_fragments << video_repair::kRemainingShift;
+      if (m_weak_uplink.load()) header->packet_flags |= video_repair::kWeakUplink;
     }
     cache = fec.fragment_idx < fec.n_primary_fragments;
   }

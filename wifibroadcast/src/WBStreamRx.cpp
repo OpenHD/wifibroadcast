@@ -272,21 +272,28 @@ void WBStreamRx::send_video_feedback(const WBPacketHeader& header,
   else if (!(header.packet_flags & WB_PACKET_FLAG_RETRANSMITTED))
     m_loss.observe(header.stream_packet_idx);
   unsigned requested = 0;
-  if ((header.packet_flags & kEnd) && now >= m_next_request) {
+  // Request only the deficit that will remain even if every subsequent
+  // packet arrives. This overlaps the return trip with the block tail.
+  const int remaining = header.packet_flags >> kRemainingShift;
+  const bool early = remaining > 0 && remaining <= static_cast<int>(kEarlyWindow);
+  if ((early || (header.packet_flags & kEnd)) && now >= m_next_request &&
+      !(header.packet_flags & WB_PACKET_FLAG_RETRANSMITTED)) {
     FECPayloadHdr fec;
     memcpy(&fec, payload, sizeof(fec));
     auto* block = m_fec_decoder->pending_block(fec.block_idx);
     if (block && block->get_n_primary_fragments() == fec.n_primary_fragments &&
         fec.n_primary_fragments <= MAX_N_P_FRAGMENTS_PER_BLOCK) {
       const auto need = block->get_missing_primary_packets();
-      if (need && *need > 0 && *need <= static_cast<int>(kBudget)) {
-        for (int i = 0; i < fec.n_primary_fragments && requested < *need; ++i) {
+      const int deficit = need.value_or(0) - remaining;
+      if (deficit > 0 && deficit <= static_cast<int>(kBudget)) {
+        const int sent = std::min<int>(fec.fragment_idx + 1, fec.n_primary_fragments);
+        for (int i = 0; i < sent && requested < deficit; ++i) {
           if (!block->hasFragment(i)) {
             message.request(i);
             ++requested;
           }
         }
-        message.header.stream_packet_idx = header.stream_packet_idx;
+        message.header.stream_packet_idx = header.stream_packet_idx + remaining;
       }
     }
   }

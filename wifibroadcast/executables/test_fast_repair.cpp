@@ -68,6 +68,26 @@ int main() {
   nack.request(1);
   nack.request(127);
   auto start = Clock::now();
+  BitrateCalculator bitrate;
+  PacketsPerSecondCalculator rate;
+  bitrate.get_last_or_recalculate(100000, 0ms);
+  rate.get_last_or_recalculate(250, 0ms);
+  std::this_thread::sleep_for(2ms);
+  check(bitrate.get_last_or_recalculate(0, 0ms) == 0 &&
+            rate.get_last_or_recalculate(0, 0ms) == 0,
+        "receiver reset must not inflate rates");
+  Sender burst;
+  burst.feedback(nack, start);
+  burst.feedback(nack, start + 1ms);
+  check(burst.latest_quality().burst_until == Clock::time_point{}, "duplicate NACK");
+  Report next;
+  next.feedback.request(1);
+  next.feedback.header.stream_packet_idx = 30;
+  burst.report(next, start + 150ms);
+  burst.feedback(Feedback{}, start + 200ms);
+  check(burst.latest_quality().burst_until == start + 3150ms, "burst protection");
+  burst.reset();
+  check(burst.latest_quality().burst_until == Clock::time_point{}, "session reset");
   check(!sender.begin(start), "default off");
   sender.feedback(nack, start);
   auto prime = [&] {

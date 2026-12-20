@@ -400,7 +400,9 @@ class BitrateCalculator {
   uint64_t recalculateSinceLast(const uint64_t curr_bytes_received) {
     const auto now = std::chrono::steady_clock::now();
     const auto deltaTime = now - last_time;
-    const auto deltaBytes = curr_bytes_received - bytes_last_time;
+    // A new receiver session resets counters between samples.
+    const auto deltaBytes = curr_bytes_received >= bytes_last_time
+                                ? curr_bytes_received - bytes_last_time : 0;
     const auto delta_bits = deltaBytes * 8;
     last_time = now;
     bytes_last_time = curr_bytes_received;
@@ -448,7 +450,8 @@ class PacketsPerSecondCalculator {
   uint64_t recalculateSinceLast(uint64_t curr_packets) {
     const auto now = std::chrono::steady_clock::now();
     const auto deltaTime = now - last_time;
-    const auto deltaPackets = curr_packets - packets_last_time;
+    const auto deltaPackets = curr_packets >= packets_last_time
+                                  ? curr_packets - packets_last_time : 0;
     last_time = now;
     packets_last_time = curr_packets;
     const auto delta_time_us =

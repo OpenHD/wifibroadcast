@@ -52,23 +52,24 @@ class FunkyQueue {
     cv.notify_one();
     return 0;
   }
+  // Wake the consumer for an out-of-band event without enqueuing a frame.
+  // Latch the event so feedback arriving just before wait is not missed.
+  void notify_event() {
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      event_pending = true;
+    }
+    cv.notify_one();
+  }
+
   // Wait up to timeout until element is available.
   template <typename Rep, typename Period>
   std::optional<T> wait_dequeue_timed(
       std::chrono::duration<Rep, Period> const& timeout) {
     std::unique_lock<std::mutex> ul(mtx);
-    if (!queue.empty()) {
-      auto tmp = queue.front();
-      queue.pop();
-      return tmp;
-    }
-    const auto res =
-        cv.wait_for(ul, timeout, [this]() { return !queue.empty(); });
-    if (!res) {
-      // Timeout
-      return std::nullopt;
-    }
-    assert(!queue.empty());
+    cv.wait_for(ul, timeout, [this]() { return event_pending || !queue.empty(); });
+    event_pending = false;
+    if (queue.empty()) return std::nullopt;
     auto tmp = queue.front();
     queue.pop();
     return tmp;
@@ -80,6 +81,7 @@ class FunkyQueue {
 
  private:
   const int m_capacity;
+  bool event_pending = false;
   std::queue<T> queue;
   std::mutex mtx;
   std::condition_variable cv;

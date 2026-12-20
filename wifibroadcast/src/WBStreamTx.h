@@ -158,13 +158,24 @@ class WBStreamTx {
     if (percent >= 15 && percent <= 100) m_weak_uplink = true;
     else if (percent <= 8 || percent > 100) m_weak_uplink = false;
   }
-  void on_uart_feedback(const video_repair::Report& report) {
+  void handle_video_feedback(const video_repair::Report& report) {
     if (!options.allow_video_repair) return;
     const auto now = video_repair::Clock::now();
     if (report.feedback.header.packet_type == video_repair::kReport)
       m_repair.report(report, now);
     else
       m_repair.feedback(report.feedback, now);
+    if (m_block_queue) {
+      for (auto mask : report.feedback.missing) {
+        if (mask) {
+          m_block_queue->notify_event();
+          break;
+        }
+      }
+    }
+  }
+  void on_uart_feedback(const video_repair::Report& report) {
+    handle_video_feedback(report);
   }
   video_repair::Quality video_quality() { return m_repair.latest_quality(); }
   // only valid when actually doing FEC

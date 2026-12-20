@@ -20,6 +20,10 @@ constexpr auto kLease = std::chrono::milliseconds(1500);
 constexpr uint8_t kEnd = 1u << 1;
 // Air advertises impaired reverse reception on the final fragment only.
 constexpr uint8_t kWeakUplink = 1u << 2;
+// The high five flag bits count down to the existing block-end sequence.
+// Older peers ignore these bits and continue requesting at kEnd.
+constexpr unsigned kRemainingShift = 3;
+constexpr unsigned kEarlyWindow = 6;
 constexpr uint8_t kFeedback = 0x71;
 constexpr unsigned kBudget = 2;
 
@@ -52,6 +56,7 @@ struct Quality {
   uint32_t expected = 0;
   uint32_t missing = 0;
   bool wide = false;
+  Clock::time_point burst_until{};
 };
 
 // Measure original primary stream packets (including parity) before recovery.
@@ -80,15 +85,17 @@ class Sender {
   void feedback(const Feedback& message, Clock::time_point now) {
     std::lock_guard<std::mutex> lock(mutex);
     active_until = now + kLease;
-    pending = message;
+    accept_feedback(message, now);
   }
 
   void report(const Report& report, Clock::time_point now) {
     std::lock_guard<std::mutex> lock(mutex);
     active_until = now + kLease;
-    quality = {now, report.expected, report.missing,
-               report.feedback.header.packet_flags == 1};
-    pending = report.feedback;
+    quality.received = now;
+    quality.expected = report.expected;
+    quality.missing = report.missing;
+    quality.wide = report.feedback.header.packet_flags == 1;
+    accept_feedback(report.feedback, now);
   }
 
   Quality latest_quality() {
@@ -99,6 +106,7 @@ class Sender {
   void reset() {
     std::lock_guard<std::mutex> lock(mutex);
     quality = {};
+    last_request = {};
     active_until = {};
     pending.reset();
   }
@@ -153,6 +161,30 @@ class Sender {
   uint32_t last_sequence = 0;
 
  private:
+  // Called under mutex. Ignore empty keepalives and duplicate requests.
+  // Two distinct NACKs close together indicate that parity was exhausted,
+  // even when a short burst is diluted by hundreds of clean packets.
+  void accept_feedback(const Feedback& message, Clock::time_point now) {
+    for (auto mask : message.missing) {
+      if (!mask) continue;
+      const auto sequence = message.header.stream_packet_idx;
+      if (last_request != Clock::time_point{} &&
+          now - last_request < std::chrono::milliseconds(750)) {
+        if (sequence == last_requested_sequence) {
+          pending = message;
+          return;
+        }
+        quality.burst_until = now + std::chrono::seconds(3);
+      }
+      last_requested_sequence = sequence;
+      last_request = now;
+      pending = message;
+      return;
+    }
+  }
+
+  Clock::time_point last_request{};
+  uint32_t last_requested_sequence = 0;
   std::mutex mutex;
   Quality quality;
   std::optional<Feedback> pending;
