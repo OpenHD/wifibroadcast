@@ -7,6 +7,8 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 
 #include "../fec/FEC.h"
 #include "../fec/FECDecoder.h"
@@ -113,7 +115,19 @@ class WBStreamRx {
   video_repair::LossWindow m_loss;
   std::atomic<bool> m_video_repair{false};
   video_repair::Clock::time_point m_next_refresh{}, m_next_request{};
-  video_repair::Clock::time_point m_next_repeat{};
+  struct PendingFeedback {
+    video_repair::Report report;
+    unsigned requested;
+    bool weak;
+    bool uart;
+    video_repair::Clock::time_point created;
+  };
+  std::mutex m_feedback_mutex;
+  std::condition_variable m_feedback_ready;
+  std::optional<PendingFeedback> m_pending_feedback;
+  std::thread m_feedback_thread;
+  bool m_feedback_stop = false;
+  void feedback_loop();
   void send_video_feedback(const WBPacketHeader& header, const uint8_t* payload);
   std::shared_ptr<WBTxRx> m_txrx;
   std::shared_ptr<spdlog::logger> m_console;

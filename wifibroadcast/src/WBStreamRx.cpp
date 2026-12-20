@@ -43,6 +43,8 @@ WBStreamRx::WBStreamRx(std::shared_ptr<WBTxRx> txrx, Options options1)
   auto cb_sesssion = [this]() { this->on_new_session(); };
   auto handler = std::make_shared<WBTxRx::StreamRxHandler>(
       m_options.radio_port, cb_packet, cb_sesssion);
+  if (m_options.repair_header)
+    m_feedback_thread = std::thread(&WBStreamRx::feedback_loop, this);
   m_txrx->rx_register_stream_handler(handler);
   if (m_options.retransmission_request_retries < 1) {
     m_retransmission_request_retries.store(1, std::memory_order_relaxed);
@@ -66,6 +68,14 @@ WBStreamRx::~WBStreamRx() {
     if (m_process_data_thread->joinable()) {
       m_process_data_thread->join();
     }
+  }
+  if (m_feedback_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(m_feedback_mutex);
+      m_feedback_stop = true;
+    }
+    m_feedback_ready.notify_one();
+    m_feedback_thread.join();
   }
 }
 
@@ -92,7 +102,11 @@ void WBStreamRx::on_new_packet(uint64_t nonce, int wlan_index,
 }
 
 void WBStreamRx::on_new_session() {
-  m_next_refresh = m_next_request = m_next_repeat = {};
+  m_next_refresh = m_next_request = {};
+  {
+    std::lock_guard<std::mutex> lock(m_feedback_mutex);
+    m_pending_feedback.reset();
+  }
   m_loss = {};
   if (m_fec_decoder) {
     m_fec_decoder->reset_rx_queue();
@@ -289,29 +303,63 @@ void WBStreamRx::send_video_feedback(const WBPacketHeader& header,
     }
   }
   if (requested) m_next_request = now + std::chrono::milliseconds(10);
-  const bool uart = m_uart_feedback.load();
-  const bool sent = uart
-      ? (m_options.send_uart_feedback && m_options.send_uart_feedback(report))
-      : m_txrx->tx_inject_packet(m_options.radio_port,
-            reinterpret_cast<const uint8_t*>(&report), message.header.total_length,
-            m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
-  if (sent && requested) {
-    // Repeat only the small NACK. The same block-end sequence consumes
-    // one repair window on Air, even if both copies arrive. Never count
-    // the same loss report twice or repeat traffic already sent on two cards.
-    if (!uart && (header.packet_flags & kWeakUplink) && now >= m_next_repeat &&
-        !m_txrx->redundant_tx_enabled() &&
-        Clock::now() - now < std::chrono::milliseconds(2)) {
-      m_next_repeat = now + std::chrono::milliseconds(40);
-      Feedback repeat;
-      repeat.header.stream_packet_idx = message.header.stream_packet_idx;
-      repeat.missing = message.missing;
-      m_txrx->tx_inject_packet(m_options.radio_port,
-          reinterpret_cast<const uint8_t*>(&repeat), sizeof(repeat),
-          m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
+  // Devourer runs this callback in libusb event context. A synchronous
+  // bulk OUT here fails with LIBUSB_ERROR_BUSY even on an idle adapter.
+  {
+    std::lock_guard<std::mutex> lock(m_feedback_mutex);
+    if (!requested && m_pending_feedback && m_pending_feedback->requested)
+      return;
+    m_pending_feedback = PendingFeedback{report, requested,
+        bool(header.packet_flags & kWeakUplink), m_uart_feedback.load(), now};
+  }
+  m_feedback_ready.notify_one();
+}
+
+void WBStreamRx::feedback_loop() {
+  using namespace video_repair;
+  Clock::time_point next_repeat{};
+  for (;;) {
+    PendingFeedback job;
+    {
+      std::unique_lock<std::mutex> lock(m_feedback_mutex);
+      m_feedback_ready.wait(lock, [this] {
+        return m_feedback_stop || m_pending_feedback.has_value();
+      });
+      if (m_feedback_stop) return;
+      job = *m_pending_feedback;
+      m_pending_feedback.reset();
     }
-    ++m_n_retransmission_requests;
-    m_n_missing_packets += requested;
+    if (!m_video_repair.load() || job.uart != m_uart_feedback.load()) continue;
+    const auto now = job.created;
+    const auto requested = job.requested;
+    if (Clock::now() - now > (requested ? std::chrono::milliseconds(4)
+                                       : std::chrono::milliseconds(100))) continue;
+    const auto& report = job.report;
+    const auto& message = report.feedback;
+    const bool uart = job.uart;
+    const bool sent = uart
+        ? (m_options.send_uart_feedback && m_options.send_uart_feedback(report))
+        : m_txrx->tx_inject_packet(m_options.radio_port,
+              reinterpret_cast<const uint8_t*>(&report), message.header.total_length,
+              m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
+    if (sent && requested) {
+      // Repeat only the small NACK. The same block-end sequence consumes
+      // one repair window on Air, even if both copies arrive. Never count
+      // the same loss report twice or repeat traffic already sent on two cards.
+      if (!uart && job.weak && now >= next_repeat &&
+          !m_txrx->redundant_tx_enabled() &&
+          Clock::now() - now < std::chrono::milliseconds(2)) {
+        next_repeat = now + std::chrono::milliseconds(40);
+        Feedback repeat;
+        repeat.header.stream_packet_idx = message.header.stream_packet_idx;
+        repeat.missing = message.missing;
+        m_txrx->tx_inject_packet(m_options.radio_port,
+            reinterpret_cast<const uint8_t*>(&repeat), sizeof(repeat),
+            m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
+      }
+      ++m_n_retransmission_requests;
+      m_n_missing_packets += requested;
+    }
   }
 }
 
