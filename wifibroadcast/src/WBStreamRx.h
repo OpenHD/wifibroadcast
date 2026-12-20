@@ -78,6 +78,9 @@ class WBStreamRx {
     int curr_in_packets_per_second = 0;
     int curr_in_bits_per_second = 0;
     int curr_out_bits_per_second = 0;
+    // Running packet counts preserve single events below one packet/s.
+    int64_t n_requested_packets = 0;
+    int64_t n_retransmitted_packets_received = 0;
     int curr_missing_packets_per_second = 0;
     int curr_retransmission_requests_per_second = 0;
     int curr_retransmission_packets_per_second = 0;

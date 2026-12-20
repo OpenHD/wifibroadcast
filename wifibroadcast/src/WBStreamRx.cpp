@@ -156,6 +156,8 @@ WBStreamRx::Statistics WBStreamRx::get_latest_stats() {
   ret.curr_out_bits_per_second =
       m_received_bitrate_calculator.get_last_or_recalculate(
           m_n_output_bytes, std::chrono::seconds(2));
+  ret.n_requested_packets = m_n_missing_packets.load();
+  ret.n_retransmitted_packets_received = m_n_retransmission_packets.load();
   ret.curr_missing_packets_per_second =
       m_missing_packets_per_second_calculator.get_last_or_recalculate(
           m_n_missing_packets.load(), std::chrono::seconds(2));
