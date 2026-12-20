@@ -167,6 +167,13 @@ class RadiotapHeaderTx {
         assert(true);
     }
   };
+  // Pin the return control rate without changing the shared uplink header.
+  RadiotapHeaderTx for_feedback() const {
+    auto header = *this;
+    header.radiotapHeaderData.mcs.modulationIndex = 0;
+    return header;
+  }
+
   const uint8_t *getData() const {
     return (const uint8_t *)&radiotapHeaderData;
   }

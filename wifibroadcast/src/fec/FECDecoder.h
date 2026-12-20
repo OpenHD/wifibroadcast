@@ -115,6 +115,11 @@ class FECDecoder {
   };
   FECRxStats stats{};
   void reset_rx_queue();
+
+  RxBlock* pending_block(uint32_t idx) {
+    if (rx_queue.empty() || rx_queue.front()->getBlockIdx() != idx) return nullptr;
+    return rx_queue.front().get();
+  }
 };
 
 #endif  // FEC_DECODER_HPP

@@ -17,6 +17,8 @@
 #include "TimeHelper.hpp"
 #include "UINT16SeqNrHelper.hpp"
 #include "WBTxRx.h"
+#include "../radiotap/RadiotapHeaderTxHolder.hpp"
+#include "VideoRepair.h"
 #include "wifibroadcast_spdlog.h"
 
 /**
@@ -29,7 +31,13 @@ class WBStreamRx {
   typedef std::function<void(const uint8_t *payload,
                              const std::size_t payloadSize)>
       OUTPUT_DATA_CALLBACK;
+  void set_uart_feedback(bool enabled) { m_uart_feedback.store(enabled); }
+  void set_auto_rate(bool enabled) { m_auto_rate.store(enabled); }
+  void set_video_repair(bool enabled) { m_video_repair.store(enabled); }
   struct Options {
+    std::shared_ptr<RadiotapHeaderTxHolder> repair_header;
+    std::function<bool()> can_receive_40mhz;
+    std::function<bool(const video_repair::Report&)> send_uart_feedback;
     // needs to match the radio port of the corresponding tx
     uint8_t radio_port = 0;
     // enable / disable fec
@@ -100,6 +108,13 @@ class WBStreamRx {
 
  private:
   const Options m_options;
+  std::atomic<bool> m_uart_feedback{false};
+  std::atomic<bool> m_auto_rate{false};
+  video_repair::LossWindow m_loss;
+  std::atomic<bool> m_video_repair{false};
+  video_repair::Clock::time_point m_next_refresh{}, m_next_request{};
+  video_repair::Clock::time_point m_next_repeat{};
+  void send_video_feedback(const WBPacketHeader& header, const uint8_t* payload);
   std::shared_ptr<WBTxRx> m_txrx;
   std::shared_ptr<spdlog::logger> m_console;
   // Callback that is called with the decoded data

@@ -18,6 +18,7 @@
 #include "SimpleStream.hpp"
 #include "TimeHelper.hpp"
 #include "WBPacketHeader.h"
+#include "VideoRepair.h"
 #include "WBTxRx.h"
 
 /**
@@ -61,6 +62,7 @@ class WBStreamTx {
     uint8_t default_packet_type = WB_PACKET_TYPE_TELEMETRY;
     // Bitmask of packet types eligible for retransmission (1 << type)
     uint8_t retransmission_packet_type_mask = 0;
+    bool allow_video_repair = false;
   };
   WBStreamTx(std::shared_ptr<WBTxRx> txrx, Options options,
              std::shared_ptr<RadiotapHeaderTxHolder> radiotap_header_holder);
@@ -152,6 +154,19 @@ class WBStreamTx {
     uint32_t curr_block_until_tx_avg_us;
   };
   Statistics get_latest_stats();
+  void update_uplink_loss(int percent) {
+    if (percent >= 15 && percent <= 100) m_weak_uplink = true;
+    else if (percent <= 8 || percent > 100) m_weak_uplink = false;
+  }
+  void on_uart_feedback(const video_repair::Report& report) {
+    if (!options.allow_video_repair) return;
+    const auto now = video_repair::Clock::now();
+    if (report.feedback.header.packet_type == video_repair::kReport)
+      m_repair.report(report, now);
+    else
+      m_repair.feedback(report.feedback, now);
+  }
+  video_repair::Quality video_quality() { return m_repair.latest_quality(); }
   // only valid when actually doing FEC
   struct FECStats {
     MinMaxAvg<std::chrono::nanoseconds> curr_fec_encode_time{};
@@ -176,6 +191,11 @@ class WBStreamTx {
   void set_max_history_size_for_type(uint8_t packet_type, size_t max_size);
 
  private:
+  void begin_video_block(int total);
+  void try_video_repair();
+  video_repair::Sender m_repair;
+  std::atomic<bool> m_weak_uplink{false};
+  int m_remaining_fragments = 0;
   const Options options;
   std::shared_ptr<WBTxRx> m_txrx;
   std::shared_ptr<RadiotapHeaderTxHolder> m_radiotap_header_holder;
@@ -213,7 +233,7 @@ class WBStreamTx {
   // The thread that consumes the provided packets or blocks, set to sched param
   // realtime
   std::unique_ptr<std::thread> m_process_data_thread;
-  bool m_process_data_thread_run = true;
+  std::atomic<bool> m_process_data_thread_run{true};
   uint64_t m_n_dropped_packets = 0;
   int32_t m_n_dropped_frames = 0;
   // Time fragments / blocks spend in the non-blocking atomic queue.
@@ -236,7 +256,7 @@ class WBStreamTx {
   void process_enqueued_packet(const EnqueuedPacket& packet);
   void process_enqueued_block(const EnqueuedBlock& block);
   void dirty_process_enqueued_frame(const EnqueuedBlock& block);
-  void send_packet(const uint8_t* packet, int packet_len);
+  void send_packet(const std::vector<uint8_t>& bytes, bool cache = false);
   std::atomic<bool> m_enable_encryption = true;
   std::atomic<bool> m_use_external_crypto = false;
 

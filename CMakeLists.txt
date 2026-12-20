@@ -15,6 +15,12 @@ target_link_libraries(benchmark PRIVATE ${WB_TARGET_LINK_LIBRARIES})
 add_executable(udp_generator_validator wifibroadcast/executables/udp_generator_validator.cpp)
 target_link_libraries(udp_generator_validator PRIVATE ${WB_TARGET_LINK_LIBRARIES})
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_fast_repair EXCLUDE_FROM_ALL wifibroadcast/executables/test_fast_repair.cpp)
+  target_link_libraries(test_fast_repair PRIVATE ${WB_TARGET_LINK_LIBRARIES})
+  target_link_options(test_fast_repair PRIVATE "-Wl,--wrap=sendto")
+endif()
+
 add_executable(unit_test wifibroadcast/executables/unit_test.cpp)
 target_link_libraries(unit_test PRIVATE ${WB_TARGET_LINK_LIBRARIES})
 

@@ -92,6 +92,8 @@ void WBStreamRx::on_new_packet(uint64_t nonce, int wlan_index,
 }
 
 void WBStreamRx::on_new_session() {
+  m_next_refresh = m_next_request = m_next_repeat = {};
+  m_loss = {};
   if (m_fec_decoder) {
     m_fec_decoder->reset_rx_queue();
   }
@@ -214,24 +216,102 @@ void WBStreamRx::internal_process_packet(const uint8_t *data, int data_len) {
     return;
   }
 
+  const bool repair = m_video_repair.load() && m_options.repair_header &&
+                      header->packet_type == WB_PACKET_TYPE_VIDEO;
   if ((header->packet_flags & WB_PACKET_FLAG_RETRANSMITTED) &&
-      is_retransmission_enabled_for_packet_type(header->packet_type)) {
+      (repair || is_retransmission_enabled_for_packet_type(header->packet_type))) {
     m_console->debug("Received retransmitted packet, seq: {}",
                      header->stream_packet_idx);
     m_n_retransmission_packets.fetch_add(1, std::memory_order_relaxed);
   }
 
   // Gap detection
-  check_gap_and_request(header->packet_type, header->stream_packet_idx);
+  if (repair) {
+    m_first_packet_received_by_type[header->packet_type] = false;
+  } else {
+    m_loss = {};
+    check_gap_and_request(header->packet_type, header->stream_packet_idx);
+  }
 
   if (m_options.enable_fec) {
     if (!FECDecoder::validate_packet_size(payload_len)) {
       m_console->debug("invalid fec packet size {}", payload_len);
       return;
     }
-    m_fec_decoder->process_valid_packet(payload, payload_len);
+    if (m_fec_decoder->process_valid_packet(payload, payload_len) && repair)
+      send_video_feedback(*header, payload);
   } else {
     m_fec_disabled_decoder->process_packet(payload, payload_len);
+  }
+}
+
+void WBStreamRx::send_video_feedback(const WBPacketHeader& header,
+                                     const uint8_t* payload) {
+  using namespace video_repair;
+  const auto now = Clock::now();
+  Report report;
+  auto& message = report.feedback;
+  const bool automatic = m_auto_rate.load();
+  if (!automatic) m_loss = {};
+  else if (!(header.packet_flags & WB_PACKET_FLAG_RETRANSMITTED))
+    m_loss.observe(header.stream_packet_idx);
+  unsigned requested = 0;
+  if ((header.packet_flags & kEnd) && now >= m_next_request) {
+    FECPayloadHdr fec;
+    memcpy(&fec, payload, sizeof(fec));
+    auto* block = m_fec_decoder->pending_block(fec.block_idx);
+    if (block && block->get_n_primary_fragments() == fec.n_primary_fragments &&
+        fec.n_primary_fragments <= MAX_N_P_FRAGMENTS_PER_BLOCK) {
+      const auto need = block->get_missing_primary_packets();
+      if (need && *need > 0 && *need <= static_cast<int>(kBudget)) {
+        for (int i = 0; i < fec.n_primary_fragments && requested < *need; ++i) {
+          if (!block->hasFragment(i)) {
+            message.request(i);
+            ++requested;
+          }
+        }
+        message.header.stream_packet_idx = header.stream_packet_idx;
+      }
+    }
+  }
+  if (!requested && now < m_next_refresh) return;
+  // Bound attempts even in passive mode or with a busy transmitter.
+  if (now >= m_next_refresh) {
+    m_next_refresh = now + kRefresh;
+    if (automatic) {
+      message.header.packet_type = kReport;
+      message.header.total_length = sizeof(report);
+      message.header.packet_flags = m_options.can_receive_40mhz &&
+                                    m_options.can_receive_40mhz();
+      report.expected = m_loss.expected;
+      report.missing = m_loss.missing;
+      m_loss.expected = m_loss.missing = 0;
+    }
+  }
+  if (requested) m_next_request = now + std::chrono::milliseconds(10);
+  const bool uart = m_uart_feedback.load();
+  const bool sent = uart
+      ? (m_options.send_uart_feedback && m_options.send_uart_feedback(report))
+      : m_txrx->tx_inject_packet(m_options.radio_port,
+            reinterpret_cast<const uint8_t*>(&report), message.header.total_length,
+            m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
+  if (sent && requested) {
+    // Repeat only the small NACK. The same block-end sequence consumes
+    // one repair window on Air, even if both copies arrive. Never count
+    // the same loss report twice or repeat traffic already sent on two cards.
+    if (!uart && (header.packet_flags & kWeakUplink) && now >= m_next_repeat &&
+        !m_txrx->redundant_tx_enabled() &&
+        Clock::now() - now < std::chrono::milliseconds(2)) {
+      m_next_repeat = now + std::chrono::milliseconds(40);
+      Feedback repeat;
+      repeat.header.stream_packet_idx = message.header.stream_packet_idx;
+      repeat.missing = message.missing;
+      m_txrx->tx_inject_packet(m_options.radio_port,
+          reinterpret_cast<const uint8_t*>(&repeat), sizeof(repeat),
+          m_options.repair_header->thread_safe_get().for_feedback(), true, false, true);
+    }
+    ++m_n_retransmission_requests;
+    m_n_missing_packets += requested;
   }
 }
 

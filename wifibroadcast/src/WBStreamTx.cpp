@@ -31,9 +31,31 @@ WBStreamTx::WBStreamTx(
                   options.enable_retransmission ? "Y" : "N");
 
   // If retransmission enabled, register listener for requests
-  if (options.enable_retransmission) {
+  if (options.enable_retransmission || options.allow_video_repair) {
     auto cb_packet = [this](uint64_t nonce, int wlan_index, const uint8_t* data,
                             const int data_len) {
+      if (options.allow_video_repair && data_len == sizeof(video_repair::Report)) {
+        video_repair::Report report;
+        memcpy(&report, data, sizeof(report));
+        const auto& h = report.feedback.header;
+        if (h.packet_type == video_repair::kReport && h.total_length == sizeof(report) &&
+            h.packet_flags <= 1 && report.missing <= report.expected &&
+            report.expected <= 1100000)
+          m_repair.report(report, video_repair::Clock::now());
+        return;
+      }
+      if (options.allow_video_repair &&
+          data_len == sizeof(video_repair::Feedback)) {
+        video_repair::Feedback message;
+        memcpy(&message, data, sizeof(message));
+        if (message.header.packet_type == video_repair::kFeedback &&
+            message.header.total_length == sizeof(message) &&
+            message.header.packet_flags == 0) {
+          m_repair.feedback(message, video_repair::Clock::now());
+          return;
+        }
+      }
+      if (!options.enable_retransmission) return;
       // Check if it's a retransmission request
       if (data_len >= (int)sizeof(WBPacketHeader)) {
         const WBPacketHeader* header = (const WBPacketHeader*)data;
@@ -55,8 +77,7 @@ WBStreamTx::WBStreamTx(
         }
       }
     };
-    // We don't need session callback for this simple listener
-    auto cb_session = []() {};
+    auto cb_session = [this]() { m_repair.reset(); };
     auto handler = std::make_shared<WBTxRx::StreamRxHandler>(
         options.radio_port, cb_packet, cb_session);
     m_txrx->rx_register_stream_handler(handler);
@@ -90,7 +111,7 @@ WBStreamTx::WBStreamTx(
 }
 
 WBStreamTx::~WBStreamTx() {
-  if (options.enable_retransmission) {
+  if (options.enable_retransmission || options.allow_video_repair) {
     m_txrx->rx_unregister_stream_handler(options.radio_port);
   }
   m_process_data_thread_run = false;
@@ -198,6 +219,7 @@ int WBStreamTx::enqueue_block_dropping(
     m_count_bytes_data_provided += fragment->size();
   }
   auto item = std::make_shared<EnqueuedBlock>();
+  item->packet_type = options.default_packet_type;
   item->fragments = fragments;
   item->max_block_size = max_block_size;
   item->fec_overhead_perc = fec_overhead_perc;
@@ -281,8 +303,11 @@ void WBStreamTx::loop_process_data() {
   static constexpr std::int64_t timeout_usecs = 100 * 1000;
   if (options.enable_fec) {
     while (m_process_data_thread_run) {
-      auto opt_frame =
-          m_block_queue->wait_dequeue_timed(std::chrono::milliseconds(100));
+      const bool repair_window = options.allow_video_repair &&
+                                 m_repair.live(video_repair::Clock::now());
+      auto opt_frame = m_block_queue->wait_dequeue_timed(
+          std::chrono::milliseconds(repair_window ? 1 : 100));
+      if (!opt_frame && repair_window) try_video_repair();
       if (opt_frame.has_value()) {
         auto frame = opt_frame.value();
         // dequeued frame
@@ -357,6 +382,7 @@ void WBStreamTx::process_enqueued_block(
   for (auto& x_block : blocks) {
     const auto n_secondary_f = calculate_n_secondary_fragments(
         x_block.size(), block.fec_overhead_perc);
+    begin_video_block(x_block.size() + n_secondary_f);
     m_fec_encoder->encode_block(x_block, n_secondary_f);
   }
 }
@@ -370,15 +396,43 @@ void WBStreamTx::dirty_process_enqueued_frame(
   const int n_primary_fragments = blocksize::div_ceil(block.frame->size(), MTU);
   const int n_secondary_fragments = calculate_n_secondary_fragments(
       n_primary_fragments, block.fec_overhead_perc);
+  begin_video_block(n_primary_fragments + n_secondary_fragments);
   m_fec_encoder->fragment_and_encode(block.frame->data(), block.frame->size(),
                                      n_primary_fragments,
                                      n_secondary_fragments);
 }
 
-void WBStreamTx::send_packet(const uint8_t* packet, int packet_len) {
+void WBStreamTx::begin_video_block(int total) {
+  if (options.allow_video_repair)
+    m_remaining_fragments = m_repair.begin(video_repair::Clock::now()) ? total : 0;
+}
+
+void WBStreamTx::try_video_repair() {
+  using namespace video_repair;
+  m_repair.repair(Clock::now(), [this](const Sender::Packet& packet,
+                                       Clock::time_point deadline) {
+    const auto header = m_radiotap_header_holder->thread_safe_get();
+    if (!m_process_data_thread_run || m_block_queue->get_current_size() ||
+        Clock::now() >= deadline || packet.external != m_use_external_crypto.load() ||
+        packet.encrypt != m_enable_encryption.load() ||
+        packet.generation != m_txrx->video_crypto_generation()) return false;
+    if (!m_txrx->tx_inject_packet(options.radio_port, packet.bytes.data(),
+                                 packet.bytes.size(), header, packet.encrypt,
+                                 packet.external, true)) return false;
+    ++m_n_injected_packets;
+    m_count_bytes_data_injected += packet.bytes.size();
+    return true;
+  });
+}
+
+void WBStreamTx::send_packet(const std::vector<uint8_t>& bytes, bool cache) {
+  const auto* packet = bytes.data();
+  const int packet_len = bytes.size();
   const auto radiotap_header = m_radiotap_header_holder->thread_safe_get();
   const bool encrypt = m_enable_encryption.load();
   const bool use_external_crypto = m_use_external_crypto.load();
+  if (cache) m_repair.remember(bytes, encrypt, use_external_crypto,
+                               m_txrx->video_crypto_generation());
   m_txrx->tx_inject_packet(options.radio_port, packet, packet_len,
                            radiotap_header, encrypt, use_external_crypto);
   m_n_injected_packets++;
@@ -422,7 +476,19 @@ void WBStreamTx::prepare_and_send_packet(const uint8_t* data, int len,
     }
   }
 
-  send_packet(new_packet.data(), new_packet.size());
+  bool cache = false;
+  if (m_remaining_fragments > 0 && packet_type == WB_PACKET_TYPE_VIDEO &&
+      len >= sizeof(FECPayloadHdr)) {
+    FECPayloadHdr fec;
+    memcpy(&fec, data, sizeof(fec));
+    if (--m_remaining_fragments == 0) {
+      header->packet_flags |= video_repair::kEnd;
+      if (m_weak_uplink.load()) header->packet_flags |= video_repair::kWeakUplink;
+      m_repair.last_sequence = header->stream_packet_idx;
+    }
+    cache = fec.fragment_idx < fec.n_primary_fragments;
+  }
+  send_packet(new_packet, cache);
 }
 
 void WBStreamTx::process_retransmission_request(uint8_t packet_type,
@@ -447,7 +513,7 @@ void WBStreamTx::process_retransmission_request(uint8_t packet_type,
       WBPacketHeader* header = (WBPacketHeader*)retransmit_data.data();
       header->packet_flags |= WB_PACKET_FLAG_RETRANSMITTED;
 
-      send_packet(retransmit_data.data(), retransmit_data.size());
+      send_packet(retransmit_data);
       return;
     }
   }

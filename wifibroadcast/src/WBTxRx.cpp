@@ -287,10 +287,16 @@ bool WBTxRx::restart_interfaces(
 bool WBTxRx::tx_inject_packet(const uint8_t stream_index, const uint8_t* data,
                               int data_len,
                               const RadiotapHeaderTx& tx_radiotap_header,
-                              bool encrypt, bool use_external_crypto) {
+                              bool encrypt, bool use_external_crypto,
+                              bool only_if_idle) {
   assert(data_len <= MAX_PACKET_PAYLOAD_SIZE);
   assert(stream_index >= STREAM_INDEX_MIN && stream_index <= STREAM_INDEX_MAX);
-  std::lock_guard<std::mutex> guard(m_tx_mutex);
+  std::unique_lock<std::mutex> guard(m_tx_mutex, std::defer_lock);
+  if (only_if_idle) {
+    if (!guard.try_lock()) return false;
+  } else {
+    guard.lock();
+  }
   // for openhd ground station functionality
   if (m_disable_all_transmissions) {
     return false;

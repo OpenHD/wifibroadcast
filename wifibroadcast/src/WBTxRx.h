@@ -172,7 +172,8 @@ class WBTxRx {
   // Returns whether at least one local transport accepted the frame.
   bool tx_inject_packet(uint8_t stream_index, const uint8_t* data, int data_len,
                         const RadiotapHeaderTx& tx_radiotap_header,
-                        bool encrypt, bool use_external_crypto = false);
+                        bool encrypt, bool use_external_crypto = false,
+                        bool only_if_idle = false);
   uint64_t video_crypto_generation() const { return m_video_crypto_generation.load(); }
   bool load_external_encryption_plugin(const std::string& path = "");
   /**
@@ -302,6 +303,7 @@ class WBTxRx {
   // (Hints at power issues)
   bool get_card_has_disconnected(int card_idx);
   void set_enable_redundant_tx(bool enable);
+  bool redundant_tx_enabled() const { return m_enable_redundant_tx.load(); }
   // Runtime radio controls for the userspace Devourer backend. They return
   // false/no-op when the Linux backend is active.
   bool set_devourer_channel(int frequency_mhz, int channel_width_mhz);
