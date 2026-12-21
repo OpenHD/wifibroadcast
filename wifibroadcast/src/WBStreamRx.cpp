@@ -43,8 +43,21 @@ WBStreamRx::WBStreamRx(std::shared_ptr<WBTxRx> txrx, Options options1)
   auto cb_sesssion = [this]() { this->on_new_session(); };
   auto handler = std::make_shared<WBTxRx::StreamRxHandler>(
       m_options.radio_port, cb_packet, cb_sesssion);
-  if (m_options.repair_header)
+  if (m_options.repair_header) {
+    handler->cb_rf = [this](int card, const radiotap::rx::ParsedRxRadiotapPacket& packet) {
+      if (!m_video_repair.load() || !m_auto_rate.load()) return;
+      video_repair::Signal signal;
+      auto consider = [&](const radiotap::rx::KeyRfIndicators& path) {
+        signal.consider(path.radiotap_dbm_antsignal.value_or(-128),
+                        path.radiotap_dbm_antnoise.value_or(-128));
+      };
+      for (const auto& path : packet.rf_paths) consider(path);
+      if (signal.rssi == -128) consider(packet.rf_adapter);
+      std::lock_guard<std::mutex> lock(m_feedback_mutex);
+      m_signal.observe(card, signal, video_repair::Clock::now());
+    };
     m_feedback_thread = std::thread(&WBStreamRx::feedback_loop, this);
+  }
   m_txrx->rx_register_stream_handler(handler);
   if (m_options.retransmission_request_retries < 1) {
     m_retransmission_request_retries.store(1, std::memory_order_relaxed);
@@ -106,6 +119,8 @@ void WBStreamRx::on_new_session() {
   {
     std::lock_guard<std::mutex> lock(m_feedback_mutex);
     m_pending_feedback.reset();
+    m_pending_request.reset();
+    m_signal = {};
   }
   m_loss = {};
   if (m_fec_decoder) {
@@ -316,29 +331,76 @@ void WBStreamRx::send_video_feedback(const WBPacketHeader& header,
   // bulk OUT here fails with LIBUSB_ERROR_BUSY even on an idle adapter.
   {
     std::lock_guard<std::mutex> lock(m_feedback_mutex);
-    if (!requested && m_pending_feedback && m_pending_feedback->requested)
-      return;
-    m_pending_feedback = PendingFeedback{report, requested,
+    // Keep an urgent repair and a periodic report in separate slots.
+    // A report carrying its own request is still just one injection.
+    auto& slot = requested ? m_pending_request : m_pending_feedback;
+    slot = PendingFeedback{report, requested,
         bool(header.packet_flags & kWeakUplink), m_uart_feedback.load(), now};
   }
   m_feedback_ready.notify_one();
 }
 
+void WBStreamRx::release_auto_locked() {
+  // Tell Air about a deliberate opt-out even if video packets have stopped.
+  m_pending_feedback.reset();
+  m_pending_request.reset();
+  m_signal = {};
+  m_release_remaining = 3;
+  m_feedback_ready.notify_one();
+}
+
+void WBStreamRx::set_auto_rate(bool enabled) {
+  std::lock_guard<std::mutex> lock(m_feedback_mutex);
+  const bool was_enabled = m_auto_rate.exchange(enabled);
+  if (enabled) m_release_remaining = 0;
+  else if (was_enabled && m_video_repair.load() && m_options.repair_header)
+    release_auto_locked();
+}
+
+void WBStreamRx::set_video_repair(bool enabled) {
+  std::lock_guard<std::mutex> lock(m_feedback_mutex);
+  const bool was_enabled = m_video_repair.exchange(enabled);
+  if (enabled) m_release_remaining = 0;
+  else if (was_enabled && m_auto_rate.load() && m_options.repair_header)
+    release_auto_locked();
+}
+
 void WBStreamRx::feedback_loop() {
   using namespace video_repair;
   Clock::time_point next_repeat{};
+  Clock::time_point next_release{};
   for (;;) {
     PendingFeedback job;
     {
       std::unique_lock<std::mutex> lock(m_feedback_mutex);
-      m_feedback_ready.wait(lock, [this] {
-        return m_feedback_stop || m_pending_feedback.has_value();
-      });
+      while (!m_feedback_stop && !m_pending_request && !m_pending_feedback) {
+        if (!m_release_remaining) m_feedback_ready.wait(lock);
+        else if (Clock::now() >= next_release) break;
+        else m_feedback_ready.wait_until(lock, next_release);
+      }
       if (m_feedback_stop) return;
-      job = *m_pending_feedback;
-      m_pending_feedback.reset();
+      if (m_pending_request) {
+        job = *m_pending_request;
+        m_pending_request.reset();
+      } else if (m_release_remaining && Clock::now() >= next_release) {
+        --m_release_remaining;
+        next_release = Clock::now() + std::chrono::milliseconds(20);
+        job = PendingFeedback{Report{}, 0, false, m_uart_feedback.load(), Clock::now()};
+        job.report.feedback.header.stream_packet_idx = kManual;
+      } else {
+        job = *m_pending_feedback;
+        m_pending_feedback.reset();
+        auto& header = job.report.feedback.header;
+        header.stream_packet_idx = header.packet_type == kReport
+            ? m_signal.take(Clock::now()).encode() : kManual;
+      }
     }
-    if (!m_video_repair.load() || job.uart != m_uart_feedback.load()) continue;
+    const bool release = !job.requested &&
+        job.report.feedback.header.stream_packet_idx == kManual;
+    if ((!m_video_repair.load() && !release) || job.uart != m_uart_feedback.load())
+      continue;
+    if (release && m_video_repair.load() && m_auto_rate.load()) continue;
+    if (job.report.feedback.header.packet_type == kReport && !m_auto_rate.load()) continue;
     const auto now = job.created;
     const auto requested = job.requested;
     if (Clock::now() - now > (requested ? std::chrono::milliseconds(4)

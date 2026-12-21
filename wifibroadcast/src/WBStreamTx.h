@@ -158,13 +158,14 @@ class WBStreamTx {
     if (percent >= 15 && percent <= 100) m_weak_uplink = true;
     else if (percent <= 8 || percent > 100) m_weak_uplink = false;
   }
-  void handle_video_feedback(const video_repair::Report& report) {
+  void handle_video_feedback(const video_repair::Report& report,
+                             std::optional<uint64_t> radio_id = {}) {
     if (!options.allow_video_repair) return;
     const auto now = video_repair::Clock::now();
     if (report.feedback.header.packet_type == video_repair::kReport)
-      m_repair.report(report, now);
+      m_repair.report(report, now, radio_id);
     else
-      m_repair.feedback(report.feedback, now);
+      m_repair.feedback(report.feedback, now, radio_id);
     if (m_block_queue) {
       for (auto mask : report.feedback.missing) {
         if (mask) {

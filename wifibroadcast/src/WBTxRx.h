@@ -196,6 +196,7 @@ class WBTxRx {
     uint8_t radio_port;  // For which multiplexed stream this handles events
     SPECIFIC_OUTPUT_DATA_CB
     cb_packet;  // called every time a packet for this stream is received
+    std::function<void(int, const radiotap::rx::ParsedRxRadiotapPacket&)> cb_rf;
     NEW_SESSION_CB cb_session;  // called every time a new session is detected
     StreamRxHandler(uint8_t radio_port1, SPECIFIC_OUTPUT_DATA_CB cb_packet1,
                     NEW_SESSION_CB cb_session1)

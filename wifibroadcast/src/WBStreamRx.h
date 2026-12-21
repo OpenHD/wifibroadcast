@@ -34,8 +34,12 @@ class WBStreamRx {
                              const std::size_t payloadSize)>
       OUTPUT_DATA_CALLBACK;
   void set_uart_feedback(bool enabled) { m_uart_feedback.store(enabled); }
-  void set_auto_rate(bool enabled) { m_auto_rate.store(enabled); }
-  void set_video_repair(bool enabled) { m_video_repair.store(enabled); }
+  void set_auto_rate(bool enabled);
+  void set_video_repair(bool enabled);
+  void set_card_snr(unsigned card, int db) {
+    std::lock_guard<std::mutex> lock(m_feedback_mutex);
+    m_signal.set_card_snr(card, db, video_repair::Clock::now());
+  }
   struct Options {
     std::shared_ptr<RadiotapHeaderTxHolder> repair_header;
     std::function<bool()> can_receive_40mhz;
@@ -126,8 +130,12 @@ class WBStreamRx {
     video_repair::Clock::time_point created;
   };
   std::mutex m_feedback_mutex;
+  video_repair::SignalWindow m_signal;
+  void release_auto_locked();
+  unsigned m_release_remaining = 0;
   std::condition_variable m_feedback_ready;
   std::optional<PendingFeedback> m_pending_feedback;
+  std::optional<PendingFeedback> m_pending_request;
   std::thread m_feedback_thread;
   bool m_feedback_stop = false;
   void feedback_loop();

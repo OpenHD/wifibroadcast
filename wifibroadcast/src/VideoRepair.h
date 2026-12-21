@@ -51,12 +51,113 @@ struct Report {
 };
 static_assert(sizeof(Report) == 32);
 
+// An empty request mask has no block sequence. Older peers ignore this
+// word and UART carries it unchanged. Never reuse the word on a real NACK.
+constexpr uint32_t kManual = 0x534cffff;
+inline bool empty_mask(const Feedback& msg) {
+  for (auto mask : msg.missing)
+    if (mask) return false;
+  return true;
+}
+
+struct Signal {
+  int rssi = -128, snr = -128;
+  static bool valid_rssi(int dbm) { return dbm >= -120 && dbm < 0; }
+  static bool valid_snr(int db) { return db >= -20 && db <= 80; }
+
+  // Keep the measurements from the same antenna on the same packet.
+  void consider(int dbm, int noise) {
+    if (!valid_rssi(dbm)) return;
+    const int margin = noise > -128 && noise <= -40 && valid_snr(dbm - noise)
+                           ? dbm - noise : -128;
+    if (dbm > rssi || (dbm == rssi && margin > snr)) {
+      rssi = dbm;
+      snr = margin;
+    }
+  }
+
+  uint32_t encode() const {
+    const unsigned power = valid_rssi(rssi) ? -rssi : 0;
+    const unsigned margin = valid_snr(snr) ? snr + 21 : 0;
+    return 0x534c0000u | (power << 8) | margin;
+  }
+  static Signal decode(const Feedback& msg) {
+    const uint32_t word = msg.header.stream_packet_idx;
+    if (!empty_mask(msg) || (word >> 16) != 0x534c) return {};
+    const int power = -int((word >> 8) & 255);
+    const int margin = int(word & 255) - 21;
+    return {valid_rssi(power) ? power : -128, valid_snr(margin) ? margin : -128};
+  }
+};
+
+// One window per feedback interval. No allocation or hardware reads in RX.
+// A diversity card seeing only a stray packet cannot dominate a full window.
+class SignalWindow {
+ public:
+  void set_card_snr(unsigned card, int db, Clock::time_point now) {
+    if (card < fallback.size()) fallback[card] = {db, now};
+  }
+
+  void observe(unsigned card, Signal sample, Clock::time_point now) {
+    if (card >= cards.size() || !Signal::valid_rssi(sample.rssi)) return;
+    auto& c = cards[card];
+    if (now - c.start > 2 * kRefresh) c = {};
+    if (!c.count) c.start = now;
+    if (c.count >= 1000000) return;
+    c.power += sample.rssi;
+    ++c.count;
+    if (Signal::valid_snr(sample.snr)) {
+      c.margin += sample.snr;
+      ++c.paired;
+    }
+  }
+
+  Signal take(Clock::time_point now) {
+    int most = 0;
+    for (auto& c : cards) {
+      if (now - c.start > 2 * kRefresh) c = {};
+      if (c.count > most) most = c.count;
+    }
+    Signal best;
+    for (unsigned i = 0; i < cards.size(); ++i) {
+      const auto& c = cards[i];
+      if (!c.count || 2 * c.count < most) continue;
+      const int power = (c.power - c.count / 2) / c.count;
+      int margin = -128;
+      if (4 * c.paired >= c.count) {
+        margin = c.margin / c.paired;
+      } else if (now - fallback[i].stamp < std::chrono::milliseconds(900) &&
+                 Signal::valid_snr(fallback[i].snr)) {
+        margin = fallback[i].snr;
+      }
+      if (power > best.rssi || (power == best.rssi && margin > best.snr))
+        best = {power, margin};
+    }
+    cards = {};
+    return best;
+  }
+
+ private:
+  struct Samples {
+    int count = 0, paired = 0, power = 0, margin = 0;
+    Clock::time_point start{};
+  };
+  struct Driver {
+    int snr = -128;
+    Clock::time_point stamp{};
+  };
+  std::array<Samples, 4> cards{};
+  std::array<Driver, 4> fallback{};
+};
+
 struct Quality {
   Clock::time_point received{};
   uint32_t expected = 0;
   uint32_t missing = 0;
   bool wide = false;
   Clock::time_point burst_until{};
+  Signal signal{};
+  bool manual = false;
 };
 
 // Measure original primary stream packets (including parity) before recovery.
@@ -82,15 +183,34 @@ struct LossWindow {
 // snapshot and never injects a repair from the radio receive callback.
 class Sender {
  public:
-  void feedback(const Feedback& message, Clock::time_point now) {
+  void feedback(const Feedback& message, Clock::time_point now,
+                std::optional<uint64_t> radio_id = {}) {
     std::lock_guard<std::mutex> lock(mutex);
+    if (empty_mask(message) && !new_observation(radio_id)) return;
     active_until = now + kLease;
+    // RC3 sends ordinary empty heartbeats in manual mode. Allow those
+    // to release an expired legacy link, but never infer opt-out from silence.
+    const auto word = message.header.stream_packet_idx;
+    const bool legacy_release = !modern && word == 0 &&
+        quality.received != Clock::time_point{} && now - quality.received >= kLease;
+    if (empty_mask(message) && (word == kManual || legacy_release)) {
+      quality = {};
+      quality.manual = true;
+      return;
+    }
     accept_feedback(message, now);
   }
 
-  void report(const Report& report, Clock::time_point now) {
+  void report(const Report& report, Clock::time_point now,
+              std::optional<uint64_t> radio_id = {}) {
     std::lock_guard<std::mutex> lock(mutex);
+    if (!new_observation(radio_id)) return;
     active_until = now + kLease;
+    if (empty_mask(report.feedback) &&
+        (report.feedback.header.stream_packet_idx >> 16) == 0x534c)
+      modern = true;
+    quality.manual = false;
+    quality.signal = Signal::decode(report.feedback);
     quality.received = now;
     quality.expected = report.expected;
     quality.missing = report.missing;
@@ -106,6 +226,8 @@ class Sender {
   void reset() {
     std::lock_guard<std::mutex> lock(mutex);
     quality = {};
+    latest_radio_id.reset();
+    modern = false;
     last_request = {};
     active_until = {};
     pending.reset();
@@ -161,6 +283,18 @@ class Sender {
   uint32_t last_sequence = 0;
 
  private:
+  // Diversity receivers can deliver copies of one radio observation.
+  // Do not renew its timestamp or undo a newer mode change. UART has
+  // no radio sequence number. Real standalone NACKs bypass this filter.
+  bool new_observation(std::optional<uint64_t> id) {
+    if (!id) return true;
+    if (latest_radio_id && *id <= *latest_radio_id) return false;
+    latest_radio_id = id;
+    return true;
+  }
+  std::optional<uint64_t> latest_radio_id;
+  bool modern = false;
+
   // Called under mutex. Ignore empty keepalives and duplicate requests.
   // Two distinct NACKs close together indicate that parity was exhausted,
   // even when a short burst is diluted by hundreds of clean packets.

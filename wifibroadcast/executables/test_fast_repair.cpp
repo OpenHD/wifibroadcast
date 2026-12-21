@@ -1,6 +1,7 @@
 // Linux dummy-link test. Drop selected video packets before the Unix socket.
 #include <sys/socket.h>
 
+#include <array>
 #include <atomic>
 #include <iostream>
 
@@ -10,6 +11,7 @@
 using namespace std::chrono_literals;
 static std::atomic<int> drops{0}, sent{0};
 static std::atomic<int> reverse_packets{0}, reverse_drops{0}, wrong_rate{0};
+static std::atomic<bool> emulate_rf{false};
 extern "C" ssize_t __real_sendto(int, const void*, size_t, int, const sockaddr*,
                                  socklen_t);
 extern "C" ssize_t __wrap_sendto(int fd, const void* data, size_t n, int flags,
@@ -33,6 +35,21 @@ extern "C" ssize_t __wrap_sendto(int fd, const void* data, size_t n, int flags,
       --drops;
       return n;
     }
+    if (emulate_rf) {
+      // Simulate the RX metadata a monitor driver supplies. Preserve
+      // the header length, 802.11 frame and video payload byte for byte.
+      std::array<uint8_t, 2000> packet{};
+      if (n > packet.size()) return -1;
+      constexpr auto size = RadiotapHeaderTx::SIZE_BYTES;
+      static_assert(size >= 10 && size < 256);
+      packet[2] = size;
+      packet[4] = (1u << 5) | (1u << 6);  // dBm signal and noise
+      packet[8] = static_cast<uint8_t>(-72);
+      packet[9] = static_cast<uint8_t>(-91);
+      memcpy(packet.data() + size, static_cast<const uint8_t*>(data) + size,
+             n - size);
+      return __real_sendto(fd, packet.data(), n, flags, addr, len);
+    }
   }
   return __real_sendto(fd, data, n, flags, addr, len);
 }
@@ -44,8 +61,126 @@ static void check(bool ok, const char* message) {
   }
 }
 
+static void test_signal_window() {
+  using namespace video_repair;
+  const auto t = Clock::time_point{} + 60s;
+  Signal antenna;
+  antenna.consider(-77, -110);
+  antenna.consider(-66, -86);
+  antenna.consider(0, -90);
+  check(antenna.rssi == -66 && antenna.snr == 20,
+        "RSSI and noise must come from the same antenna");
+  antenna.consider(-63, 0);
+  check(antenna.rssi == -63 && antenna.snr == -128,
+        "missing noise must clear the previous antenna's SNR");
+
+  SignalWindow window;
+  for (int i = 0; i < 4; ++i) window.observe(0, {-80, 14}, t);
+  window.observe(1, {-68, 16}, t);
+  window.observe(1, {-72, 20}, t);
+  window.observe(2, {-40, 35}, t);
+  auto signal = window.take(t + kRefresh);
+  check(signal.rssi == -70 && signal.snr == 18,
+        "diversity averages one reliable card and ignores a stray packet");
+  signal = window.take(t + kRefresh);
+  check(signal.rssi == -128 && signal.snr == -128, "single-use RF window");
+  window.observe(0, {-50, 40}, t + kRefresh);
+  signal = window.take(t + 3 * kRefresh + 1ms);
+  check(signal.rssi == -128 && signal.snr == -128, "stale RF window");
+
+  window.set_card_snr(0, 40, t + 1s);
+  window.set_card_snr(1, 17, t + 1s);
+  window.observe(1, antenna, t + 1s);
+  check(window.take(t + 1s).snr == 17, "same-card driver SNR fallback");
+  window.observe(1, {-68, 9}, t + 1100ms);
+  check(window.take(t + 1100ms).snr == 9, "paired noise precedes driver SNR");
+  window.observe(1, antenna, t + 2s);
+  signal = window.take(t + 2s);
+  check(signal.rssi == -63 && signal.snr == -128, "stale driver SNR");
+}
+
+static void test_rf_protocol() {
+  using namespace video_repair;
+  const auto t = Clock::time_point{} + 60s;
+  Sender sender;
+  Report report;
+  report.feedback.header = {1, kReport, 0, sizeof(Report)};
+  report.expected = 200;
+  report.missing = 3;
+  sender.report(report, t);
+  auto quality = sender.latest_quality();
+  check(quality.wide && quality.expected == 200 && quality.missing == 3 &&
+            quality.signal.rssi == -128 && quality.signal.snr == -128,
+        "legacy report keeps loss counters without inventing RF");
+  sender.feedback(Feedback{}, t + kRefresh);
+  check(!sender.latest_quality().manual, "legacy heartbeat during active lease");
+  sender.feedback(Feedback{}, t + kLease);
+  check(sender.latest_quality().manual, "legacy manual heartbeat after expiry");
+
+  auto& header = report.feedback.header;
+  header.stream_packet_idx = Signal{}.encode();
+  sender.report(report, t + 1800ms, 9);
+  quality = sender.latest_quality();
+  check(!quality.manual && quality.signal.rssi == -128 &&
+            quality.signal.snr == -128 && quality.expected == 200,
+        "automatic mode supports loss-only feedback");
+  header.stream_packet_idx = Signal{-82, -3}.encode();
+  sender.report(report, t + 2s, 10);
+  quality = sender.latest_quality();
+  check(!quality.manual && quality.signal.rssi == -82 && quality.signal.snr == -3,
+        "signed RF report resumes automatic control");
+  sender.report(report, t + 2100ms, 10);
+  check(sender.latest_quality().received == t + 2s,
+        "duplicate radio report cannot refresh stale data");
+  sender.feedback(Feedback{}, t + 4s, 11);
+  check(!sender.latest_quality().manual, "modern peer requires explicit opt-out");
+
+  header.stream_packet_idx = 0x534c7966;  // Out of range: -121 dBm, +81 dB.
+  auto signal = Signal::decode(report.feedback);
+  check(signal.rssi == -128 && signal.snr == -128, "malformed RF fields");
+  header.stream_packet_idx = Signal{-65, 24}.encode();
+  report.feedback.request(127);
+  sender.report(report, t + 4100ms, 12);
+  quality = sender.latest_quality();
+  check(!empty_mask(report.feedback) && quality.signal.rssi == -128 &&
+            quality.signal.snr == -128 && quality.missing == 3,
+        "last NACK bit prevents a block sequence being decoded as RF");
+
+  Feedback nack;
+  nack.header.stream_packet_idx = kManual;
+  nack.request(0);
+  check(sender.begin(t + 4200ms), "repair lease after RF report");
+  sender.last_sequence = kManual;
+  sender.remember({0}, false, false, 0);
+  sender.feedback(nack, t + 4201ms, 13);
+  int repairs = 0;
+  sender.repair(t + 4202ms, [&](const Sender::Packet&, Clock::time_point) {
+    ++repairs;
+    return true;
+  });
+  check(repairs == 1 && !sender.latest_quality().manual,
+        "NACK matching the manual word still repairs video");
+  Feedback release;
+  release.header.stream_packet_idx = kManual;
+  sender.feedback(release, t + 4300ms, 14);
+  sender.report(report, t + 4400ms, 12);
+  quality = sender.latest_quality();
+  check(empty_mask(release) && quality.manual &&
+            quality.received == Clock::time_point{},
+        "delayed report cannot undo an explicit manual release");
+  sender.reset();
+  report.feedback.missing = {};
+  sender.report(report, t + 4500ms, 1);
+  quality = sender.latest_quality();
+  check(!quality.manual && quality.received == t + 4500ms &&
+            quality.signal.rssi == -65 && quality.signal.snr == 24,
+        "new session accepts a lower radio id");
+}
+
 int main() {
   using namespace video_repair;
+  test_signal_window();
+  test_rf_protocol();
   RadiotapHeaderTx::UserSelectableParams uplink{};
   uplink.bandwidth = 40;
   uplink.mcs_index = 5;
@@ -196,6 +331,8 @@ int main() {
   std::cout << "pre-FEC missing=" << quality.missing << " wide=" << quality.wide
             << std::endl;
   check(quality.wide && quality.missing == 7, "pre-FEC report");
+  check(quality.signal.rssi == -128 && quality.signal.snr == -128,
+        "dummy radio reports no RF");
   exercise(1, 4, 0);
   int prior = reverse_packets;
   exercise(2, 4, 1);
@@ -241,8 +378,10 @@ int main() {
           "live FEC change");
   }
   std::cout << "Live FEC 10/20/30/40/30/20/10 passed" << std::endl;
+  emulate_rf = true;
   for (int rate : {10, 20, 30, 40, 0}) {
     const bool enabled = rate != 0;
+    rx.set_uart_feedback(rate == 20);
     const int mbps = enabled ? rate : 10;
     rx.set_video_repair(enabled);
     int before = received;
@@ -259,8 +398,11 @@ int main() {
       auto report = tx.video_quality();
       check(Clock::now() - report.received < kLease && report.expected > 0 &&
             report.missing == 0, "fresh clean report");
+      check(report.signal.rssi == -72 && report.signal.snr == 19,
+            "radiotap signal and noise reach Air over radio and UART feedback");
     }
   }
+  check(tx.video_quality().manual, "repair disabled releases automatic control");
   air->stop_receiving();
   ground->stop_receiving();
 }

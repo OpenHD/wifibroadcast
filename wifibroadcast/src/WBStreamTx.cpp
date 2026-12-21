@@ -45,7 +45,7 @@ WBStreamTx::WBStreamTx(
         if (h.packet_type == video_repair::kReport && h.total_length == sizeof(report) &&
             h.packet_flags <= 1 && report.missing <= report.expected &&
             report.expected <= 1100000)
-          handle_video_feedback(report);
+          handle_video_feedback(report, nonce);
         return;
       }
       if (options.allow_video_repair &&
@@ -55,7 +55,7 @@ WBStreamTx::WBStreamTx(
         if (message.header.packet_type == video_repair::kFeedback &&
             message.header.total_length == sizeof(message) &&
             message.header.packet_flags == 0) {
-          handle_video_feedback(video_repair::Report{message});
+          handle_video_feedback(video_repair::Report{message}, nonce);
           return;
         }
       }

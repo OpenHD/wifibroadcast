@@ -945,6 +945,10 @@ void WBTxRx::process_common_stream_packet(
           "{}", radiotap::rx::parsed_radiotap_to_string(parsedPacket.value()));
     }
 
+    // Only the handler for the validated stream may use these readings.
+    const auto rx = m_rx_handlers.find(radio_port.multiplex_index);
+    if (rx != m_rx_handlers.end() && rx->second->cb_rf && parsedPacket)
+      rx->second->cb_rf(wlan_idx, *parsedPacket);
     m_rx_stats.count_p_valid++;
     m_rx_stats.count_bytes_valid += pkt_payload_size;
 
@@ -1160,28 +1164,23 @@ void WBTxRx::start_receiving() {
           const size_t frame_size = packet.Data.size() - 4;
           radiotap::rx::KeyRfIndicators adapter;
           std::vector<radiotap::rx::KeyRfIndicators> paths;
-          int strongest_path = -1;
           uint8_t strongest_raw = 0;
           for (int i = 0; i < 4; ++i) {
             const uint8_t raw = packet.RxAtrib.rssi[i];
-            if (raw == 0) continue;
+            if (raw == 0 || raw >= 110) continue;
+            radiotap::rx::KeyRfIndicators indicators;
+            const int dbm = int(raw) - 110;
+            indicators.radiotap_dbm_antsignal = static_cast<int8_t>(dbm);
+            // Devourer uses zero for absent PHY status, not 0 dB SNR.
+            const int snr = packet.RxAtrib.snr[i];
+            const int noise = dbm - snr / 2;
+            if (snr != 0 && noise > -128 && noise < 0)
+              indicators.radiotap_dbm_antnoise = static_cast<int8_t>(noise);
             if (raw > strongest_raw) {
               strongest_raw = raw;
-              strongest_path = i;
+              adapter = indicators;
             }
-            radiotap::rx::KeyRfIndicators indicators;
-            indicators.radiotap_dbm_antsignal =
-                static_cast<int8_t>(static_cast<int>(raw) - 110);
-            indicators.radiotap_dbm_antnoise = static_cast<int8_t>(
-                static_cast<int>(raw) - 110 - packet.RxAtrib.snr[i] / 2);
             paths.push_back(indicators);
-          }
-          if (strongest_path >= 0) {
-            adapter.radiotap_dbm_antsignal = static_cast<int8_t>(
-                static_cast<int>(strongest_raw) - 110);
-            adapter.radiotap_dbm_antnoise = static_cast<int8_t>(
-                static_cast<int>(strongest_raw) - 110 -
-                packet.RxAtrib.snr[strongest_path] / 2);
           }
           const auto* frame = packet.Data.data();
           const radiotap::rx::ParsedRxRadiotapPacket parsed{
