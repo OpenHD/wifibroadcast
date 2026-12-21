@@ -1,1 +1,1 @@
-Example tx / rx key, generated from the default openhd bind phrase "openhd"
+Example test asset (not used by OpenHD community builds).
